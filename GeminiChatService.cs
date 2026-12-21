@@ -270,13 +270,14 @@ namespace FinancePlanner
                 return null;
             }
 
-            decimal? excludedAmount = ExtractExcludedAmount(instruction);
+            ExpenseQuery query = ExpenseQuery.Parse(instruction, DateTime.Today.Year);
             decimal total = 0;
             int rowCount = 0;
             foreach (string row in sectionMatch.Groups["rows"].Value.Split('\n'))
             {
                 if (row.Contains("deposit", StringComparison.OrdinalIgnoreCase) ||
-                    row.Contains("credit", StringComparison.OrdinalIgnoreCase))
+                    row.Contains("credit", StringComparison.OrdinalIgnoreCase) ||
+                    query.ExcludedDescriptions.Any(description => row.Contains(description, StringComparison.OrdinalIgnoreCase)))
                 {
                     continue;
                 }
@@ -290,7 +291,7 @@ namespace FinancePlanner
                     continue;
                 }
 
-                if (excludedAmount.HasValue && amount == excludedAmount.Value)
+                if (query.ExcludedAmounts.Contains(amount))
                 {
                     continue;
                 }
@@ -300,18 +301,6 @@ namespace FinancePlanner
             }
 
             return rowCount == 0 ? null : total;
-        }
-
-        private static decimal? ExtractExcludedAmount(string instruction)
-        {
-            Match amountMatch = Regex.Match(instruction, @"(?<![\d,])(?:\d{1,3}(?:,\d{3})+|\d{4,})(?:\.\d{1,2})?(?![\d,])");
-            return amountMatch.Success && decimal.TryParse(
-                amountMatch.Value.Replace(",", string.Empty),
-                NumberStyles.Number,
-                CultureInfo.InvariantCulture,
-                out decimal amount)
-                ? amount
-                : null;
         }
 
         private static string ReplaceFinalTotal(string response, decimal calculatedTotal)
