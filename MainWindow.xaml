@@ -11,7 +11,9 @@
         MinHeight="560"
         MinWidth="820"
         Background="#F4F7FB">
-    <Grid Margin="32">
+    <TabControl Margin="32">
+        <TabItem Header="Planner">
+            <Grid>
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="520" />
             <ColumnDefinition Width="24" />
@@ -98,6 +100,7 @@
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
                 <StackPanel>
@@ -135,7 +138,66 @@
                             FontWeight="SemiBold"
                             Click="SendInstructionButton_Click" />
                 </Grid>
+                <TextBlock x:Name="AiStatusText"
+                           Grid.Row="3"
+                           Margin="0,8,0,0"
+                           Foreground="#617083"
+                           FontSize="12"
+                           Text="Ready"
+                           TextWrapping="Wrap" />
             </Grid>
         </Border>
-    </Grid>
+            </Grid>
+        </TabItem>
+        <TabItem Header="Monthly expenses">
+            <Grid Margin="24">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <StackPanel>
+                    <TextBlock Text="Monthly expenses"
+                               FontSize="28"
+                               FontWeight="Bold"
+                               Foreground="#182230" />
+                    <TextBlock Margin="0,6,0,18"
+                               Text="Each period runs from the 18th through the 18th. Say ‘save this’ in the chat to add the latest calculation."
+                               Foreground="#617083"
+                               TextWrapping="Wrap" />
+                </StackPanel>
+                <ListView x:Name="ExpenseList"
+                          Grid.Row="1"
+                          BorderThickness="0"
+                          Background="Transparent">
+                    <ListView.ItemTemplate>
+                        <DataTemplate>
+                            <Border Margin="0,0,0,10"
+                                    Padding="16"
+                                    Background="White"
+                                    CornerRadius="10">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="220" />
+                                        <ColumnDefinition Width="140" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="{Binding PeriodLabel}"
+                                               FontWeight="SemiBold"
+                                               Foreground="#26374A" />
+                                    <TextBlock Grid.Column="1"
+                                               Text="{Binding AmountLabel}"
+                                               FontWeight="Bold"
+                                               Foreground="#2D6CDF" />
+                                    <TextBlock Grid.Column="2"
+                                               Text="{Binding Summary}"
+                                               TextWrapping="Wrap"
+                                               Foreground="#617083" />
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+            </Grid>
+        </TabItem>
+    </TabControl>
 </Window>

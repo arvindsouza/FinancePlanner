@@ -2,3 +2,4 @@ appsettings.local.json
 bin/
 obj/
 .vs/
+expenses.json

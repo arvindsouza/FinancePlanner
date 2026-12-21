@@ -1,4 +1,7 @@
 ﻿using System.IO;
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Text.RegularExpressions;
 using System.Text;
 using Microsoft.Win32;
 using System.Windows;
@@ -19,6 +22,11 @@ namespace FinancePlanner
     {
         private string mCachedPdfText = string.Empty;
         private GeminiChatService? mChatService;
+        private readonly ObservableCollection<ExpenseRecord> mExpenses = new();
+        private readonly string mExpensesPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "FinancePlanner",
+            "expenses.json");
 
         private TextBlock StatusText => (TextBlock)FindName("UploadStatusText");
         private DatePicker StartDate => (DatePicker)FindName("StartDatePicker");
@@ -28,10 +36,13 @@ namespace FinancePlanner
         private StackPanel ChatMessages => (StackPanel)FindName("ChatMessagesPanel");
         private TextBox ChatInput => (TextBox)FindName("ChatInputTextBox");
         private Button SendButton => (Button)FindName("SendInstructionButton");
+        private TextBlock AiStatus => (TextBlock)FindName("AiStatusText");
 
         public MainWindow()
         {
             InitializeComponent();
+            ExpenseList.ItemsSource = mExpenses;
+            LoadExpenses();
         }
 
         private void ChoosePdfButton_Click(object sender, RoutedEventArgs e)
@@ -224,12 +235,22 @@ namespace FinancePlanner
 
             try
             {
-                mChatService ??= new GeminiChatService();
+                SetAiStatus("Preparing the document and checking available models...");
+                mChatService ??= new GeminiChatService(SetAiStatus);
                 string response = await mChatService.GetResponseAsync(mCachedPdfText, instruction);
                 AppendChatMessage("Assistant", response);
+                if (IsSaveInstruction(instruction))
+                {
+                    ExpenseRecord expense = CreateExpenseRecord(instruction, response);
+                    InsertExpenseInOrder(expense);
+                    SaveExpenses();
+                    AppendChatMessage("Assistant", $"Saved to {expense.PeriodLabel}.");
+                }
+                SetAiStatus("Ready");
             }
             catch (Exception exception)
             {
+                SetAiStatus("Request failed. See the chat for details.");
                 AppendChatMessage("Assistant", $"Unable to process the instruction: {exception.Message}");
             }
             finally
@@ -237,6 +258,17 @@ namespace FinancePlanner
                 SendButton.IsEnabled = true;
                 ChatInput.Focus();
             }
+        }
+
+        private void SetAiStatus(string status)
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                Dispatcher.Invoke(() => SetAiStatus(status));
+                return;
+            }
+
+            AiStatus.Text = status;
         }
 
         private void AppendChatMessage(string speaker, string message)
@@ -251,6 +283,104 @@ namespace FinancePlanner
             };
 
             ChatMessages.Children.Add(chatMessage);
+        }
+
+        private bool IsSaveInstruction(string instruction)
+        {
+            return instruction.Contains("save this", StringComparison.OrdinalIgnoreCase) ||
+                instruction.Contains("save it", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private ExpenseRecord CreateExpenseRecord(string instruction, string response)
+        {
+            DateTime today = DateTime.Today;
+            DateTime periodStart = today.Day >= 18
+                ? new DateTime(today.Year, today.Month, 18)
+                : new DateTime(today.Year, today.Month, 18).AddMonths(-1);
+            DateTime periodEnd = periodStart.AddMonths(1);
+            TryExtractPeriod($"{instruction}\n{response}", ref periodStart, ref periodEnd);
+            decimal? amount = ExtractAmount(response);
+
+            return new ExpenseRecord
+            {
+                PeriodStart = periodStart,
+                PeriodEnd = periodEnd,
+                Amount = amount,
+                Summary = response
+            };
+        }
+
+        private void InsertExpenseInOrder(ExpenseRecord expense)
+        {
+            int insertIndex = 0;
+            while (insertIndex < mExpenses.Count &&
+                   mExpenses[insertIndex].PeriodStart >= expense.PeriodStart)
+            {
+                insertIndex++;
+            }
+
+            mExpenses.Insert(insertIndex, expense);
+        }
+
+        private bool TryExtractPeriod(string text, ref DateTime periodStart, ref DateTime periodEnd)
+        {
+            Match match = Regex.Match(
+                text,
+                @"(?<start>(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+\d{4})\s*(?:-|–|to)\s*(?<end>(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+\d{4})",
+                RegexOptions.IgnoreCase);
+
+            if (!match.Success ||
+                !DateTime.TryParse(match.Groups["start"].Value, CultureInfo.CurrentCulture, DateTimeStyles.AllowWhiteSpaces, out DateTime parsedStart) ||
+                !DateTime.TryParse(match.Groups["end"].Value, CultureInfo.CurrentCulture, DateTimeStyles.AllowWhiteSpaces, out DateTime parsedEnd))
+            {
+                return false;
+            }
+
+            periodStart = parsedStart.Date;
+            periodEnd = parsedEnd.Date;
+            return true;
+        }
+
+        private decimal? ExtractAmount(string response)
+        {
+            Match match = Regex.Match(response, @"(?<!\w)(?:[$£€]\s*)?([0-9]{1,3}(?:,[0-9]{3})*(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\s*(?:USD|CAD|AUD|GBP|EUR)?\b", RegexOptions.IgnoreCase);
+            if (!match.Success || !decimal.TryParse(match.Groups[1].Value.Replace(",", string.Empty), NumberStyles.Number, CultureInfo.InvariantCulture, out decimal amount))
+            {
+                return null;
+            }
+
+            return amount;
+        }
+
+        private void LoadExpenses()
+        {
+            try
+            {
+                if (File.Exists(mExpensesPath))
+                {
+                    List<ExpenseRecord>? savedExpenses = System.Text.Json.JsonSerializer.Deserialize<List<ExpenseRecord>>(File.ReadAllText(mExpensesPath));
+                    if (savedExpenses is not null)
+                    {
+                        foreach (ExpenseRecord expense in savedExpenses.OrderByDescending(expense => expense.PeriodStart))
+                        {
+                            mExpenses.Add(expense);
+                        }
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is IOException or System.Text.Json.JsonException)
+            {
+                StatusText.Text = $"Saved expenses could not be loaded: {exception.Message}";
+            }
+        }
+
+        private void SaveExpenses()
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(mExpensesPath)!);
+            File.WriteAllText(mExpensesPath, System.Text.Json.JsonSerializer.Serialize(mExpenses, new System.Text.Json.JsonSerializerOptions
+            {
+                WriteIndented = true
+            }));
         }
 
         private void EvaluationDatePicker_SelectedDateChanged(object sender, SelectionChangedEventArgs e)

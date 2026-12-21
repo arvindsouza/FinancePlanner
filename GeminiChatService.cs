@@ -1,8 +1,10 @@
 using System.Net.Http;
 using System.IO;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Azure;
 using Azure.AI.OpenAI;
 using OpenAI.Chat;
@@ -16,9 +18,11 @@ namespace FinancePlanner
         private string mModel;
         private readonly string mLocalSettingsPath;
         private readonly ChatClient? mAzureChatClient;
+        private readonly Action<string>? mStatusCallback;
 
-        public GeminiChatService()
+        public GeminiChatService(Action<string>? statusCallback = null)
         {
+            mStatusCallback = statusCallback;
             string mSettingsPath = Path.Combine(AppContext.BaseDirectory, "appsettings.json");
             using JsonDocument mSettingsDocument = JsonDocument.Parse(File.ReadAllText(mSettingsPath));
             JsonElement mGeminiSettings = mSettingsDocument.RootElement.GetProperty("Gemini");
@@ -80,25 +84,27 @@ namespace FinancePlanner
 
         public async Task<string> GetResponseAsync(string documentText, string instruction)
         {
-            string mDocumentContext = documentText.Length > 60000
-                ? documentText[..60000]
-                : documentText;
-            string mPrompt = $"You help the user analyze the contents of the supplied financial PDF. Use only the document context when answering questions about it. If the context does not contain enough information, say so.\n\nDocument context:\n{mDocumentContext}\n\nUser instruction:\n{instruction}";
+            string mDocumentContext = documentText;
+            string mPrompt = $"You help the user analyze the contents of the supplied financial PDF. Use only the document context when answering questions about it. If the user asks for a sum, inspect every transaction and number in the complete document context before calculating. Apply date ranges and exclusions exactly, show the included and excluded transactions, and provide one final total. Do not estimate, sample, omit, or recalculate from a shortened context.\n\nComplete document context:\n{mDocumentContext}\n\nUser instruction:\n{instruction}";
 
             if (!string.IsNullOrWhiteSpace(mApiKey))
             {
+                ReportStatus("Checking Gemini model availability...");
                 Exception? mLastGeminiException = null;
                 foreach (string mGeminiModel in await GetGeminiModelsAsync())
                 {
                     try
                     {
+                        ReportStatus($"Trying Gemini model: {mGeminiModel}");
                         string mResponse = await GetGeminiResponseAsync(mPrompt, mGeminiModel);
                         mModel = mGeminiModel;
                         SavePreferredGeminiModel(mGeminiModel);
-                        return mResponse;
+                        ReportStatus($"Gemini model succeeded: {mGeminiModel}");
+                        return CorrectArithmetic(mResponse, instruction);
                     }
                     catch (Exception mException)
                     {
+                        ReportStatus($"Gemini model failed: {mGeminiModel}; trying the next model...");
                         mLastGeminiException = mException;
                     }
                 }
@@ -111,10 +117,16 @@ namespace FinancePlanner
 
             if (mAzureChatClient is not null)
             {
+                ReportStatus("Trying Azure OpenAI fallback...");
                 return await GetAzureResponseAsync(mPrompt);
             }
 
             throw new InvalidOperationException("No AI provider is available.");
+        }
+
+        private void ReportStatus(string status)
+        {
+            mStatusCallback?.Invoke(status);
         }
 
         private async Task<IReadOnlyList<string>> GetGeminiModelsAsync()
@@ -163,6 +175,11 @@ namespace FinancePlanner
             string mEndpoint = $"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={Uri.EscapeDataString(mApiKey)}";
             object mRequest = new
             {
+                generationConfig = new
+                {
+                    temperature = 0,
+                    topP = 1
+                },
                 contents = new[]
                 {
                     new
@@ -197,7 +214,123 @@ namespace FinancePlanner
                 .GetProperty("content")
                 .GetProperty("parts")[0]
                 .GetProperty("text");
-            return mText.GetString() ?? "Gemini returned an empty response.";
+            return CorrectArithmetic(mText.GetString() ?? "Gemini returned an empty response.", string.Empty);
+        }
+
+        private static string CorrectArithmetic(string response, string instruction)
+        {
+            decimal? transactionTotal = TryCalculateIncludedDebits(response, instruction);
+            if (transactionTotal.HasValue)
+            {
+                return ReplaceFinalTotal(response, transactionTotal.Value);
+            }
+
+            Match totalMatch = Regex.Match(
+                response,
+                @"(?is)(?<calculation>Summing.*?amounts\s*:\s*)(?<expression>.*?)(?<total>\*\*Final\s+Total:\*\*\s*\*\*?[$£€]?\s*[\d,]+(?:\.\d{1,2})?\*\*?)");
+            if (!totalMatch.Success)
+            {
+                return response;
+            }
+
+            string expression = totalMatch.Groups["expression"].Value;
+            MatchCollection amountMatches = Regex.Matches(
+                expression,
+                @"(?<![\w.,])(?:[$£€]\s*)?(?<amount>\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)(?![\w.,])");
+            if (amountMatches.Count == 0)
+            {
+                return response;
+            }
+
+            decimal calculatedTotal = 0;
+            foreach (Match amountMatch in amountMatches)
+            {
+                if (!decimal.TryParse(
+                    amountMatch.Groups["amount"].Value.Replace(",", string.Empty),
+                    NumberStyles.Number,
+                    CultureInfo.InvariantCulture,
+                    out decimal amount))
+                {
+                    return response;
+                }
+
+                calculatedTotal += amount;
+            }
+
+            return ReplaceFinalTotal(response, calculatedTotal);
+        }
+
+        private static decimal? TryCalculateIncludedDebits(string response, string instruction)
+        {
+            Match sectionMatch = Regex.Match(
+                response,
+                @"(?is)Included\s+Transactions.*?(?<rows>(?:\r?\n|^).*?)(?:Excluded\s+Transactions|Final\s+Total)");
+            if (!sectionMatch.Success)
+            {
+                return null;
+            }
+
+            decimal? excludedAmount = ExtractExcludedAmount(instruction);
+            decimal total = 0;
+            int rowCount = 0;
+            foreach (string row in sectionMatch.Groups["rows"].Value.Split('\n'))
+            {
+                if (row.Contains("deposit", StringComparison.OrdinalIgnoreCase) ||
+                    row.Contains("credit", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                Match amountMatch = Regex.Match(
+                    row,
+                    @"(?<amount>\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\s*(?:\*\*)?\s*$");
+                if (!amountMatch.Success ||
+                    !decimal.TryParse(amountMatch.Groups["amount"].Value.Replace(",", string.Empty), NumberStyles.Number, CultureInfo.InvariantCulture, out decimal amount))
+                {
+                    continue;
+                }
+
+                if (excludedAmount.HasValue && amount == excludedAmount.Value)
+                {
+                    continue;
+                }
+
+                total += amount;
+                rowCount++;
+            }
+
+            return rowCount == 0 ? null : total;
+        }
+
+        private static decimal? ExtractExcludedAmount(string instruction)
+        {
+            Match amountMatch = Regex.Match(instruction, @"(?<![\d,])(?:\d{1,3}(?:,\d{3})+|\d{4,})(?:\.\d{1,2})?(?![\d,])");
+            return amountMatch.Success && decimal.TryParse(
+                amountMatch.Value.Replace(",", string.Empty),
+                NumberStyles.Number,
+                CultureInfo.InvariantCulture,
+                out decimal amount)
+                ? amount
+                : null;
+        }
+
+        private static string ReplaceFinalTotal(string response, decimal calculatedTotal)
+        {
+            string correctedTotal = calculatedTotal.ToString("N2", CultureInfo.InvariantCulture);
+            Match totalMatch = Regex.Match(
+                response,
+                @"(?is)(?<label>Final\s+Total\s*:\s*\*?\*?\s*)(?<amount>[$£€]?\s*[\d,]+(?:\.\d{1,2})?)");
+            if (!totalMatch.Success)
+            {
+                return response;
+            }
+
+            string correctedResponse = response.Remove(
+                totalMatch.Groups["amount"].Index,
+                totalMatch.Groups["amount"].Length);
+            return correctedResponse.Insert(
+                totalMatch.Groups["amount"].Index,
+                correctedTotal);
         }
 
         private static string NormalizeModelName(string modelName)
