@@ -22,7 +22,8 @@ namespace FinancePlanner
     {
         private string mCachedPdfText = string.Empty;
         private GeminiChatService? mChatService;
-        private readonly ObservableCollection<ExpenseRecord> mExpenses = new();
+        private ExpenseRecord? mLastCalculatedExpense;
+        private readonly ObservableCollection<ExpensePeriodGroup> mExpensePeriods = new();
         private readonly string mExpensesPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "FinancePlanner",
@@ -41,7 +42,7 @@ namespace FinancePlanner
         public MainWindow()
         {
             InitializeComponent();
-            ExpenseList.ItemsSource = mExpenses;
+            ExpenseList.ItemsSource = mExpensePeriods;
             LoadExpenses();
         }
 
@@ -235,16 +236,43 @@ namespace FinancePlanner
 
             try
             {
+                if (TryApplyPreviousAmountAdjustment(instruction, out string adjustedResponse))
+                {
+                    AppendChatMessage("Assistant", adjustedResponse);
+                    SetAiStatus("Ready");
+                    return;
+                }
+
+                if (IsSaveInstruction(instruction) && !HasDateRange(instruction))
+                {
+                    if (mLastCalculatedExpense is null)
+                    {
+                        throw new InvalidOperationException("There is no previous calculation to save.");
+                    }
+
+                    InsertExpenseInOrder(mLastCalculatedExpense);
+                    SaveExpenses();
+                    AppendChatMessage("Assistant", $"Saved the previous result to {mLastCalculatedExpense.PeriodLabel}.");
+                    SetAiStatus("Ready");
+                    return;
+                }
+
                 SetAiStatus("Preparing the document and checking available models...");
                 mChatService ??= new GeminiChatService(SetAiStatus);
                 string response = await mChatService.GetResponseAsync(mCachedPdfText, instruction);
                 AppendChatMessage("Assistant", response);
                 if (IsSaveInstruction(instruction))
                 {
-                    ExpenseRecord expense = CreateExpenseRecord(instruction, response);
+                    ExpenseRecord expense = HasDateRange(instruction) || mLastCalculatedExpense is null
+                        ? CreateExpenseRecord(instruction, response)
+                        : mLastCalculatedExpense;
                     InsertExpenseInOrder(expense);
                     SaveExpenses();
                     AppendChatMessage("Assistant", $"Saved to {expense.PeriodLabel}.");
+                }
+                else if (!IsSaveInstruction(instruction))
+                {
+                    mLastCalculatedExpense = CreateExpenseRecord(instruction, response);
                 }
                 SetAiStatus("Ready");
             }
@@ -258,6 +286,38 @@ namespace FinancePlanner
                 SendButton.IsEnabled = true;
                 ChatInput.Focus();
             }
+        }
+
+        private bool TryApplyPreviousAmountAdjustment(string instruction, out string response)
+        {
+            response = string.Empty;
+            if (mLastCalculatedExpense?.Amount is not decimal previousAmount ||
+                !Regex.IsMatch(instruction, @"\b(?:add|increase)\b", RegexOptions.IgnoreCase))
+            {
+                return false;
+            }
+
+            Match amountMatch = Regex.Match(
+                instruction,
+                @"\b(?:add|increase)\s+(?:the\s+)?(?:previous\s+number\s+by\s+|previous\s+total\s+by\s+|it\s+by\s+|the\s+amount\s+)?(?:[$£€₹]\s*)?(?<amount>\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)",
+                RegexOptions.IgnoreCase);
+            if (!amountMatch.Success ||
+                !decimal.TryParse(amountMatch.Groups["amount"].Value.Replace(",", string.Empty), NumberStyles.Number, CultureInfo.InvariantCulture, out decimal adjustment))
+            {
+                return false;
+            }
+
+            ExpenseRecord previousExpense = mLastCalculatedExpense;
+            decimal adjustedAmount = previousAmount + adjustment;
+            mLastCalculatedExpense = new ExpenseRecord
+            {
+                PeriodStart = previousExpense.PeriodStart,
+                PeriodEnd = previousExpense.PeriodEnd,
+                Amount = adjustedAmount,
+                Summary = $"{previousExpense.Summary}\nAdjusted by {adjustment:N2}."
+            };
+            response = $"Adjusted the previous total for {mLastCalculatedExpense.PeriodLabel}: {previousAmount:N2} + {adjustment:N2} = {adjustedAmount:N2}.";
+            return true;
         }
 
         private void SetAiStatus(string status)
@@ -312,37 +372,110 @@ namespace FinancePlanner
 
         private void InsertExpenseInOrder(ExpenseRecord expense)
         {
-            int insertIndex = 0;
-            while (insertIndex < mExpenses.Count &&
-                   mExpenses[insertIndex].PeriodStart >= expense.PeriodStart)
+            ExpensePeriodGroup? period = mExpensePeriods.FirstOrDefault(
+                existingPeriod => existingPeriod.PeriodStart == expense.PeriodStart &&
+                    existingPeriod.PeriodEnd == expense.PeriodEnd);
+            if (period is null)
             {
-                insertIndex++;
+                period = new ExpensePeriodGroup
+                {
+                    PeriodStart = expense.PeriodStart,
+                    PeriodEnd = expense.PeriodEnd
+                };
+                int insertIndex = 0;
+                while (insertIndex < mExpensePeriods.Count &&
+                       mExpensePeriods[insertIndex].PeriodStart <= period.PeriodStart)
+                {
+                    insertIndex++;
+                }
+
+                mExpensePeriods.Insert(insertIndex, period);
             }
 
-            mExpenses.Insert(insertIndex, expense);
+            period.Expenses.Add(expense);
         }
 
         private bool TryExtractPeriod(string text, ref DateTime periodStart, ref DateTime periodEnd)
         {
             Match match = Regex.Match(
                 text,
-                @"(?<start>(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+\d{4})\s*(?:-|–|to)\s*(?<end>(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+\d{4})",
+                @"(?<start>(?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{2,4})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:\s+\d{2,4})?))\s*(?:-|–|to)\s*(?<end>(?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{2,4})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:\s+\d{2,4})?))",
                 RegexOptions.IgnoreCase);
 
-            if (!match.Success ||
-                !DateTime.TryParse(match.Groups["start"].Value, CultureInfo.CurrentCulture, DateTimeStyles.AllowWhiteSpaces, out DateTime parsedStart) ||
-                !DateTime.TryParse(match.Groups["end"].Value, CultureInfo.CurrentCulture, DateTimeStyles.AllowWhiteSpaces, out DateTime parsedEnd))
+            if (match.Success &&
+                TryParseFlexibleDate(match.Groups["start"].Value, periodStart.Year, out DateTime parsedStart) &&
+                TryParseFlexibleDate(match.Groups["end"].Value, periodStart.Year, out DateTime parsedEnd))
+            {
+                periodStart = parsedStart.Date;
+                periodEnd = parsedEnd.Date;
+                return true;
+            }
+
+            Match numericMatch = Regex.Match(
+                text,
+                @"(?<startDay>\d{1,2})[/-](?<startMonth>\d{1,2})(?:[/-](?<startYear>\d{2,4}))?\s*(?:-|–|to)\s*(?<endDay>\d{1,2})[/-](?<endMonth>\d{1,2})(?:[/-](?<endYear>\d{2,4}))?",
+                RegexOptions.IgnoreCase);
+            if (!numericMatch.Success)
             {
                 return false;
             }
 
-            periodStart = parsedStart.Date;
-            periodEnd = parsedEnd.Date;
+            int startYear = ParseYear(numericMatch.Groups["startYear"].Value, periodStart.Year);
+            int endYear = ParseYear(numericMatch.Groups["endYear"].Value, startYear);
+            periodStart = new DateTime(
+                startYear,
+                int.Parse(numericMatch.Groups["startMonth"].Value, CultureInfo.InvariantCulture),
+                int.Parse(numericMatch.Groups["startDay"].Value, CultureInfo.InvariantCulture));
+            periodEnd = new DateTime(
+                endYear,
+                int.Parse(numericMatch.Groups["endMonth"].Value, CultureInfo.InvariantCulture),
+                int.Parse(numericMatch.Groups["endDay"].Value, CultureInfo.InvariantCulture));
+            if (periodEnd < periodStart)
+            {
+                periodEnd = periodEnd.AddYears(1);
+            }
+
             return true;
+        }
+
+        private bool TryParseFlexibleDate(string value, int fallbackYear, out DateTime date)
+        {
+            string cleanedValue = Regex.Replace(value, @"(?<=\d)(st|nd|rd|th)\b", string.Empty, RegexOptions.IgnoreCase);
+            if (!Regex.IsMatch(cleanedValue, @"\b\d{4}\b"))
+            {
+                cleanedValue = $"{cleanedValue} {fallbackYear}";
+            }
+
+            return DateTime.TryParse(cleanedValue, CultureInfo.CurrentCulture, DateTimeStyles.AllowWhiteSpaces, out date);
+        }
+
+        private int ParseYear(string value, int fallbackYear)
+        {
+            if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int year))
+            {
+                return fallbackYear;
+            }
+
+            return year < 100 ? year + 2000 : year;
         }
 
         private decimal? ExtractAmount(string response)
         {
+            MatchCollection finalTotalMatches = Regex.Matches(
+                response,
+                @"(?is)Final\s+Total(?:\s+Calculation)?\s*(?::|\r?\n|$)\s*\*{0,2}\s*(?<amount>[$£€₹]?\s*[\d,]+(?:\.\d{1,2})?)");
+            Match finalTotalMatch = finalTotalMatches.Count > 0
+                ? finalTotalMatches[^1]
+                : Match.Empty;
+            if (finalTotalMatch.Success && decimal.TryParse(
+                finalTotalMatch.Groups["amount"].Value.Replace("$", string.Empty).Replace("£", string.Empty).Replace("€", string.Empty).Replace("₹", string.Empty).Replace(",", string.Empty),
+                NumberStyles.Number,
+                CultureInfo.InvariantCulture,
+                out decimal finalAmount))
+            {
+                return finalAmount;
+            }
+
             Match match = Regex.Match(response, @"(?<!\w)(?:[$£€]\s*)?([0-9]{1,3}(?:,[0-9]{3})*(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\s*(?:USD|CAD|AUD|GBP|EUR)?\b", RegexOptions.IgnoreCase);
             if (!match.Success || !decimal.TryParse(match.Groups[1].Value.Replace(",", string.Empty), NumberStyles.Number, CultureInfo.InvariantCulture, out decimal amount))
             {
@@ -350,6 +483,12 @@ namespace FinancePlanner
             }
 
             return amount;
+        }
+
+        private bool HasDateRange(string instruction)
+        {
+            return Regex.Matches(instruction, @"\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b").Count >= 2 ||
+                Regex.IsMatch(instruction, @"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b.*\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b", RegexOptions.IgnoreCase);
         }
 
         private void LoadExpenses()
@@ -363,8 +502,15 @@ namespace FinancePlanner
                     {
                         foreach (ExpenseRecord expense in savedExpenses.OrderByDescending(expense => expense.PeriodStart))
                         {
-                            mExpenses.Add(expense);
+                            decimal? storedAmount = ExtractAmount(expense.Summary);
+                            if (storedAmount.HasValue)
+                            {
+                                expense.Amount = storedAmount.Value;
+                            }
+                            InsertExpenseInOrder(expense);
                         }
+
+                        SaveExpenses();
                     }
                 }
             }
@@ -377,7 +523,10 @@ namespace FinancePlanner
         private void SaveExpenses()
         {
             Directory.CreateDirectory(Path.GetDirectoryName(mExpensesPath)!);
-            File.WriteAllText(mExpensesPath, System.Text.Json.JsonSerializer.Serialize(mExpenses, new System.Text.Json.JsonSerializerOptions
+            List<ExpenseRecord> savedExpenses = mExpensePeriods
+                .SelectMany(period => period.Expenses)
+                .ToList();
+            File.WriteAllText(mExpensesPath, System.Text.Json.JsonSerializer.Serialize(savedExpenses, new System.Text.Json.JsonSerializerOptions
             {
                 WriteIndented = true
             }));

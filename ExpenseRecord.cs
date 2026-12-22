@@ -8,6 +8,6 @@ namespace FinancePlanner
         public string Summary { get; set; } = string.Empty;
 
         public string PeriodLabel => $"{PeriodStart:dd MMMM yyyy} - {PeriodEnd:dd MMMM yyyy}";
-        public string AmountLabel => Amount.HasValue ? Amount.Value.ToString("C") : "Amount not detected";
+        public string AmountLabel => Amount.HasValue ? $"₹{Amount.Value:N2}" : "Amount not detected";
     }
 }
